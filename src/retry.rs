@@ -1,0 +1,642 @@
+use alloc::vec::Vec;
+
+/// Retry configuration for off-chain anchor requests.
+///
+/// Controls how many times a failing operation is retried and how long to wait
+/// between attempts. The delay grows exponentially and is capped at
+/// `max_delay_ms` to prevent unbounded waits.
+///
+/// # Examples
+///
+/// ```rust
+/// use anchorkit::RetryConfig;
+///
+/// // Use sensible defaults: 3 attempts, 100 ms base, 5 s cap, ×2 multiplier.
+/// let config = RetryConfig::default();
+/// assert_eq!(config.max_attempts, 3);
+///
+/// // Custom configuration for a high-latency anchor.
+/// let config = RetryConfig::new(5, 200, 10_000, 3);
+/// assert_eq!(config.max_attempts, 5);
+/// ```
+#[derive(Clone, Debug)]
+pub struct RetryConfig {
+    /// Maximum number of attempts (including the first try).
+    pub max_attempts: u32,
+    /// Initial delay in milliseconds before the first retry.
+    pub base_delay_ms: u64,
+    /// Maximum delay in milliseconds (caps exponential growth).
+    pub max_delay_ms: u64,
+    /// Multiplier applied to the delay after each failed attempt.
+    pub backoff_multiplier: u32,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        RetryConfig {
+            max_attempts: 3,
+            base_delay_ms: 100,
+            max_delay_ms: 5_000,
+            backoff_multiplier: 2,
+        }
+    }
+}
+
+impl RetryConfig {
+    /// Create a [`RetryConfig`] with explicit values for all fields.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_attempts` - Total number of attempts including the first try.
+    ///   Must be at least `1`.
+    /// * `base_delay_ms` - Delay in milliseconds before the first retry.
+    /// * `max_delay_ms` - Upper bound on the computed delay (caps exponential growth).
+    /// * `backoff_multiplier` - Factor by which the delay is multiplied each attempt.
+    ///
+    /// # Returns
+    ///
+    /// A new [`RetryConfig`].
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use anchorkit::RetryConfig;
+    ///
+    /// let config = RetryConfig::new(5, 200, 10_000, 3);
+    /// assert_eq!(config.max_attempts, 5);
+    /// assert_eq!(config.base_delay_ms, 200);
+    /// ```
+    pub fn new(
+        max_attempts: u32,
+        base_delay_ms: u64,
+        max_delay_ms: u64,
+        backoff_multiplier: u32,
+    ) -> Self {
+        RetryConfig {
+            max_attempts,
+            base_delay_ms,
+            max_delay_ms,
+            backoff_multiplier,
+        }
+    }
+
+    /// 5 attempts, 50 ms base, 2 s max — for time-sensitive operations.
+    pub fn aggressive() -> Self {
+        RetryConfig {
+            max_attempts: 5,
+            base_delay_ms: 50,
+            max_delay_ms: 2_000,
+            backoff_multiplier: 2,
+        }
+    }
+
+    /// 2 attempts, 500 ms base, 10 s max — for conservative/low-noise retries.
+    pub fn conservative() -> Self {
+        RetryConfig {
+            max_attempts: 2,
+            base_delay_ms: 500,
+            max_delay_ms: 10_000,
+            backoff_multiplier: 2,
+        }
+    }
+
+    /// Compute the delay (ms) for a given attempt index (0-based), drawing
+    /// jitter from `jitter_source`.
+    ///
+    /// The exponential component is `min(base * multiplier^attempt, max_delay_ms)`.
+    /// Jitter is drawn from `[0, base_delay_ms / 2]` and added to that, then
+    /// the total is capped at `max_delay_ms` so the configured ceiling is never
+    /// exceeded regardless of the jitter seed.
+    ///
+    /// `delay = min(min(base * multiplier^attempt, max) + jitter(0..=base/2), max)`
+    pub fn delay_for_attempt(&self, attempt: u32, jitter_source: &mut impl JitterSource) -> u64 {
+        let exp = (self.backoff_multiplier as u64).saturating_pow(attempt);
+        let raw = self.base_delay_ms.saturating_mul(exp);
+        let capped = raw.min(self.max_delay_ms);
+        let jitter_bound = self.base_delay_ms / 2 + 1;
+        let jitter = if jitter_bound == 0 { 0 } else { jitter_source.next_seed() % jitter_bound };
+        capped.saturating_add(jitter).min(self.max_delay_ms)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JitterSource trait
+// ---------------------------------------------------------------------------
+
+/// Provides a seed value for jitter computation on each retry attempt.
+///
+/// Implementations must produce values that differ across consecutive calls
+/// to avoid the thundering-herd problem when multiple clients retry together.
+pub trait JitterSource {
+    fn next_seed(&mut self) -> u64;
+}
+
+// ---------------------------------------------------------------------------
+// LedgerJitterSource
+// ---------------------------------------------------------------------------
+
+/// Derives jitter seeds from Soroban ledger state.
+///
+/// XORs `sequence ^ timestamp ^ counter` so that consecutive calls within
+/// the same ledger still produce different seeds.
+pub struct LedgerJitterSource {
+    sequence: u32,
+    timestamp: u64,
+    counter: u64,
+}
+
+impl LedgerJitterSource {
+    pub fn new(sequence: u32, timestamp: u64) -> Self {
+        LedgerJitterSource { sequence, timestamp, counter: 0 }
+    }
+}
+
+impl JitterSource for LedgerJitterSource {
+    fn next_seed(&mut self) -> u64 {
+        let seed = (self.sequence as u64) ^ self.timestamp ^ self.counter;
+        self.counter = self.counter.wrapping_add(1);
+        seed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MockJitterSource
+// ---------------------------------------------------------------------------
+
+/// Produces a pre-configured sequence of seeds for deterministic testing.
+/// Cycles back to the start when the sequence is exhausted.
+pub struct MockJitterSource {
+    seeds: Vec<u64>,
+    index: usize,
+}
+
+impl MockJitterSource {
+    pub fn new(seeds: Vec<u64>) -> Self {
+        MockJitterSource { seeds, index: 0 }
+    }
+}
+
+impl JitterSource for MockJitterSource {
+    fn next_seed(&mut self) -> u64 {
+        if self.seeds.is_empty() {
+            return 0;
+        }
+        let seed = self.seeds[self.index % self.seeds.len()];
+        self.index += 1;
+        seed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Classify whether an error code is retryable.
+// ---------------------------------------------------------------------------
+
+/// Classify whether an error code is retryable.
+///
+/// Retryable: transient network/server errors (availability, rate limits, stale data).
+/// Non-retryable: auth failures, bad input, protocol violations.
+pub fn is_retryable(code: crate::errors::ErrorCode) -> bool {
+    use crate::errors::ErrorCode;
+    match code {
+        ErrorCode::ServicesNotConfigured
+        | ErrorCode::AttestationNotFound
+        | ErrorCode::StaleQuote
+        | ErrorCode::NoQuotesAvailable
+        | ErrorCode::CacheExpired
+        | ErrorCode::CacheNotFound
+        | ErrorCode::RateLimitExceeded => true,
+        _ => false,
+    }
+}
+
+/// Execute `f` with exponential backoff retry.
+///
+/// Calls `f` up to `config.max_attempts` times. After each failure that
+/// `retryable` classifies as transient, waits for the computed backoff delay
+/// (via `sleep_fn`) before trying again. Stops immediately on a non-retryable
+/// error or when all attempts are exhausted.
+///
+/// # Arguments
+///
+/// * `config` - Retry parameters (attempts, delays, multiplier).
+/// * `f` - The fallible operation. Receives the current attempt index (0-based).
+/// * `retryable` - Predicate that returns `true` when an error warrants a retry.
+/// * `sleep_fn` - Callback invoked with the delay in milliseconds between attempts.
+///   Inject `|_| {}` in tests to avoid real sleeps.
+///
+/// # Returns
+///
+/// `Ok(T)` on the first successful attempt, or `Err(E)` after all attempts are
+/// exhausted or a non-retryable error is encountered.
+///
+/// # Errors
+///
+/// Returns the last error produced by `f`. The error is non-retryable if
+/// `retryable` returned `false`, or all `max_attempts` were consumed.
+///
+/// # Examples
+///
+/// ```rust
+/// use anchorkit::retry::{retry_with_backoff, RetryConfig};
+///
+/// let config = RetryConfig::default();
+/// let mut calls = 0u32;
+///
+/// let result = retry_with_backoff(
+///     &config,
+///     |attempt| {
+///         calls += 1;
+///         if attempt < 2 { Err("transient") } else { Ok(42u32) }
+///     },
+///     |_err| true,   // all errors are retryable
+///     |_ms| {},      // no-op sleep
+/// );
+///
+/// A `sleep_fn` callback is provided so callers can inject real or mock sleep.
+/// `jitter_source` provides per-attempt seeds to spread retry timing.
+pub fn retry_with_backoff<T, E, F, S, J>(
+    config: &RetryConfig,
+    mut f: F,
+    retryable: impl Fn(&E) -> bool,
+    mut sleep_fn: S,
+    jitter_source: &mut J,
+) -> Result<T, E>
+where
+    F: FnMut(u32) -> Result<T, E>,
+    S: FnMut(u64),
+    J: JitterSource,
+{
+    let mut last_err: Option<E> = None;
+
+    for attempt in 0..config.max_attempts {
+        match f(attempt) {
+            Ok(val) => return Ok(val),
+            Err(e) => {
+                if !retryable(&e) || attempt + 1 >= config.max_attempts {
+                    return Err(e);
+                }
+                let delay = config.delay_for_attempt(attempt, jitter_source);
+                sleep_fn(delay);
+                last_err = Some(e);
+            }
+        }
+    }
+
+    // Safety: the loop above always returns early via `return Err(e)` when
+    // `attempt + 1 >= config.max_attempts`, so `last_err` is always `Some` here.
+    // We use an explicit match instead of expect to avoid any panic path.
+    match last_err {
+        Some(e) => Err(e),
+        None => unreachable!("retry_with_backoff: max_attempts must be >= 1"),
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    use alloc::vec;
+
+    #[derive(Debug, PartialEq)]
+    enum TestError {
+        Transient,
+        Permanent,
+    }
+
+    fn is_retryable_test(e: &TestError) -> bool {
+        matches!(e, TestError::Transient)
+    }
+
+    #[test]
+    fn test_success_on_first_try() {
+        let config = RetryConfig::default();
+        let mut calls = 0u32;
+        let mut js = MockJitterSource::new(vec![0]);
+        let result = retry_with_backoff(
+            &config,
+            |_| {
+                calls += 1;
+                Ok::<_, TestError>(42)
+            },
+            is_retryable_test,
+            |_| {},
+            &mut js,
+        );
+        assert_eq!(result, Ok(42));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn test_success_after_retry() {
+        let config = RetryConfig::default();
+        let mut calls = 0u32;
+        let mut js = MockJitterSource::new(vec![0, 0, 0]);
+        let result = retry_with_backoff(
+            &config,
+            |attempt| {
+                calls += 1;
+                if attempt < 2 {
+                    Err(TestError::Transient)
+                } else {
+                    Ok(99)
+                }
+            },
+            is_retryable_test,
+            |_| {},
+            &mut js,
+        );
+        assert_eq!(result, Ok(99));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn test_exhausted_retries() {
+        let config = RetryConfig::new(3, 10, 1000, 2);
+        let mut calls = 0u32;
+        let mut js = MockJitterSource::new(vec![0]);
+        let result = retry_with_backoff(
+            &config,
+            |_| {
+                calls += 1;
+                Err::<i32, _>(TestError::Transient)
+            },
+            is_retryable_test,
+            |_| {},
+            &mut js,
+        );
+        assert_eq!(result, Err(TestError::Transient));
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn test_non_retryable_error_stops_immediately() {
+        let config = RetryConfig::new(5, 10, 1000, 2);
+        let mut calls = 0u32;
+        let mut js = MockJitterSource::new(vec![0]);
+        let result = retry_with_backoff(
+            &config,
+            |_| {
+                calls += 1;
+                Err::<i32, _>(TestError::Permanent)
+            },
+            is_retryable_test,
+            |_| {},
+            &mut js,
+        );
+        assert_eq!(result, Err(TestError::Permanent));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn test_delay_increases_exponentially() {
+        let config = RetryConfig::new(4, 100, 10_000, 2);
+        let mut js = MockJitterSource::new(vec![0]);
+        assert!(config.delay_for_attempt(0, &mut js) >= 100);
+        assert!(config.delay_for_attempt(1, &mut js) >= 200);
+        assert!(config.delay_for_attempt(2, &mut js) >= 400);
+    }
+
+    #[test]
+    fn test_delay_capped_at_max() {
+        let config = RetryConfig::new(10, 1000, 3_000, 2);
+        let mut js = MockJitterSource::new(vec![0]);
+        assert!(config.delay_for_attempt(5, &mut js) <= config.max_delay_ms);
+    }
+
+    #[test]
+    fn test_sleep_called_between_retries() {
+        let config = RetryConfig::new(3, 50, 5000, 2);
+        let mut sleep_calls = 0u32;
+        let mut js = MockJitterSource::new(vec![0]);
+        let _ = retry_with_backoff(
+            &config,
+            |_| Err::<i32, _>(TestError::Transient),
+            is_retryable_test,
+            |_| sleep_calls += 1,
+            &mut js,
+        );
+        assert_eq!(sleep_calls, 2);
+    }
+
+    #[test]
+    fn test_aggressive_config() {
+        let cfg = RetryConfig::aggressive();
+        assert_eq!(cfg.max_attempts, 5);
+        assert_eq!(cfg.base_delay_ms, 50);
+        assert_eq!(cfg.max_delay_ms, 2_000);
+        assert_eq!(cfg.backoff_multiplier, 2);
+    }
+
+    #[test]
+    fn test_conservative_config() {
+        let cfg = RetryConfig::conservative();
+        assert_eq!(cfg.max_attempts, 2);
+        assert_eq!(cfg.base_delay_ms, 500);
+        assert_eq!(cfg.max_delay_ms, 10_000);
+        assert_eq!(cfg.backoff_multiplier, 2);
+    }
+
+    #[test]
+    fn test_aggressive_retries_up_to_five_attempts() {
+        let config = RetryConfig::aggressive();
+        let mut calls = 0u32;
+        let mut js = MockJitterSource::new(vec![0]);
+        let _ = retry_with_backoff(
+            &config,
+            |_| {
+                calls += 1;
+                Err::<i32, _>(TestError::Transient)
+            },
+            is_retryable_test,
+            |_| {},
+            &mut js,
+        );
+        assert_eq!(calls, 5);
+    }
+
+    #[test]
+    fn test_conservative_stops_after_two_attempts() {
+        let config = RetryConfig::conservative();
+        let mut calls = 0u32;
+        let mut js = MockJitterSource::new(vec![0]);
+        let _ = retry_with_backoff(
+            &config,
+            |_| {
+                calls += 1;
+                Err::<i32, _>(TestError::Transient)
+            },
+            is_retryable_test,
+            |_| {},
+            &mut js,
+        );
+        assert_eq!(calls, 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // New tests for JitterSource
+    // -----------------------------------------------------------------------
+
+    /// Two retries with different seeds produce different delays.
+    #[test]
+    fn test_different_seeds_produce_different_delays() {
+        let config = RetryConfig::new(4, 100, 10_000, 2);
+        let mut js_a = MockJitterSource::new(vec![0]);
+        let mut js_b = MockJitterSource::new(vec![49]); // max jitter for base=100
+        let delay_a = config.delay_for_attempt(0, &mut js_a);
+        let delay_b = config.delay_for_attempt(0, &mut js_b);
+        assert_ne!(delay_a, delay_b);
+    }
+
+    /// Delay is always within configured bounds [base..=max_delay_ms].
+    #[test]
+    fn test_delay_within_bounds() {
+        let config = RetryConfig::new(6, 100, 3_000, 2);
+        for seed in [0u64, 1, 25, 49, 50, 99, 1000] {
+            for attempt in 0..6u32 {
+                let mut js = MockJitterSource::new(vec![seed]);
+                let delay = config.delay_for_attempt(attempt, &mut js);
+                assert!(delay >= config.base_delay_ms, "delay {delay} < base");
+                assert!(
+                    delay <= config.max_delay_ms,
+                    "delay {delay} > max_delay_ms"
+                );
+            }
+        }
+    }
+
+    /// MockJitterSource produces deterministic results in the specified order.
+    #[test]
+    fn test_mock_source_deterministic() {
+        let config = RetryConfig::new(4, 100, 10_000, 2);
+        let seeds = vec![10u64, 20, 30];
+        let mut js = MockJitterSource::new(seeds.clone());
+
+        let d0 = config.delay_for_attempt(0, &mut js); // seed=10, jitter=10%51=10
+        let d1 = config.delay_for_attempt(1, &mut js); // seed=20, jitter=20%51=20
+        let d2 = config.delay_for_attempt(2, &mut js); // seed=30, jitter=30%51=30
+
+        assert_eq!(d0, 100 + 10); // 100 * 2^0 + 10
+        assert_eq!(d1, 200 + 20); // 100 * 2^1 + 20
+        assert_eq!(d2, 400 + 30); // 100 * 2^2 + 30
+    }
+
+    /// LedgerJitterSource produces different seeds on consecutive calls.
+    #[test]
+    fn test_ledger_jitter_source_consecutive_differ() {
+        let mut js = LedgerJitterSource::new(42, 1_000_000);
+        let s0 = js.next_seed();
+        let s1 = js.next_seed();
+        let s2 = js.next_seed();
+        assert_ne!(s0, s1);
+        assert_ne!(s1, s2);
+    }
+
+    /// retry_with_backoff passes jitter_source through to delay_for_attempt.
+    #[test]
+    fn test_mock_clock_delay_sequence() {
+        let config = RetryConfig::new(4, 100, 10_000, 2);
+        // seeds: 3, 20, 37 → jitter: 3%51=3, 20%51=20, 37%51=37
+        let mut js = MockJitterSource::new(vec![3, 20, 37]);
+        let mut recorded: Vec<u64> = Vec::new();
+
+        let _ = retry_with_backoff(
+            &config,
+            |_| Err::<i32, _>(TestError::Transient),
+            is_retryable_test,
+            |ms| recorded.push(ms),
+            &mut js,
+        );
+
+        assert_eq!(recorded.len(), 3);
+        assert_eq!(recorded[0], 100 + 3);  // attempt 0: 100*2^0 + 3
+        assert_eq!(recorded[1], 200 + 20); // attempt 1: 100*2^1 + 20
+        assert_eq!(recorded[2], 400 + 37); // attempt 2: 100*2^2 + 37
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #347 — deterministic jitter source tests
+    // -----------------------------------------------------------------------
+
+    /// LedgerJitterSource seed formula: sequence ^ timestamp ^ counter (counter starts at 0).
+    #[test]
+    fn test_ledger_jitter_source_seed_formula() {
+        let seq: u32 = 42;
+        let ts: u64 = 1_000_000;
+        let mut js = LedgerJitterSource::new(seq, ts);
+
+        assert_eq!(js.next_seed(), (seq as u64) ^ ts ^ 0);
+        assert_eq!(js.next_seed(), (seq as u64) ^ ts ^ 1);
+        assert_eq!(js.next_seed(), (seq as u64) ^ ts ^ 2);
+    }
+
+    /// LedgerJitterSource counter wraps via wrapping_add — no panic at saturation.
+    #[test]
+    fn test_ledger_jitter_source_counter_wraps() {
+        // Build a source whose counter is already at u64::MAX
+        let seq: u32 = 1;
+        let ts: u64 = 0;
+        let mut js = LedgerJitterSource { sequence: seq, timestamp: ts, counter: u64::MAX };
+        let seed = js.next_seed();
+        assert_eq!(seed, (seq as u64) ^ ts ^ u64::MAX);
+        // Next call after wrapping — counter should have wrapped to 0
+        let seed2 = js.next_seed();
+        assert_eq!(seed2, (seq as u64) ^ ts ^ 0);
+    }
+
+    /// MockJitterSource cycles back to the first seed when the list is exhausted.
+    #[test]
+    fn test_mock_jitter_source_cycles_when_exhausted() {
+        let mut js = MockJitterSource::new(vec![10, 20]);
+        assert_eq!(js.next_seed(), 10);
+        assert_eq!(js.next_seed(), 20);
+        assert_eq!(js.next_seed(), 10); // wraps back
+        assert_eq!(js.next_seed(), 20);
+    }
+
+    /// MockJitterSource with an empty seed list always returns 0.
+    #[test]
+    fn test_mock_jitter_source_empty_returns_zero() {
+        let mut js = MockJitterSource::new(vec![]);
+        assert_eq!(js.next_seed(), 0);
+        assert_eq!(js.next_seed(), 0);
+    }
+
+    /// delay_for_attempt with base_delay_ms = 0 produces 0 delay (no jitter).
+    #[test]
+    fn test_delay_for_attempt_zero_base() {
+        let config = RetryConfig::new(3, 0, 1_000, 2);
+        let mut js = MockJitterSource::new(vec![999]);
+        assert_eq!(config.delay_for_attempt(0, &mut js), 0);
+        assert_eq!(config.delay_for_attempt(1, &mut js), 0);
+    }
+
+    /// Total delay (including jitter) never exceeds max_delay_ms.
+    #[test]
+    fn test_jitter_does_not_push_past_max_delay() {
+        let config = RetryConfig::new(5, 1000, 3_000, 2);
+        // Use a large seed to maximise jitter contribution
+        for seed in [u64::MAX, 9999, 1000, 500] {
+            for attempt in 0..5u32 {
+                let mut js = MockJitterSource::new(vec![seed]);
+                let delay = config.delay_for_attempt(attempt, &mut js);
+                assert!(
+                    delay <= config.max_delay_ms,
+                    "attempt={attempt} seed={seed}: delay {delay} > max {}",
+                    config.max_delay_ms
+                );
+            }
+        }
+    }
+
+    /// Delays at each attempt level match the expected exponential formula.
+    #[test]
+    fn test_delay_per_attempt_level() {
+        // Use seed 0 (zero jitter) so we test the pure exponential component.
+        let config = RetryConfig::new(6, 100, 10_000, 2);
+        let expected = [100u64, 200, 400, 800, 1600, 3200];
+        for (attempt, &exp) in expected.iter().enumerate() {
+            let mut js = MockJitterSource::new(vec![0]);
+            assert_eq!(config.delay_for_attempt(attempt as u32, &mut js), exp,
+                "attempt {attempt}: expected {exp}");
+        }
+    }
+}

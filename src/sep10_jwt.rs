@@ -1,0 +1,716 @@
+//! Minimal SEP-10 JWT verification (JWS compact, Ed25519 / `EdDSA`) for Soroban.
+//!
+//! Verifies the anchor-signed token using a 32-byte Ed25519 public key stored on-chain.
+//! Payload must include integer `exp` (Unix seconds) and string `sub` (Stellar strkey of the client).
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::convert::TryInto;
+use soroban_sdk::{Bytes, BytesN, Env, String};
+
+/// Default maximum JWT character length. Can be overridden via contract storage key "JWTMAXLEN".
+pub const MAX_JWT_LEN: u32 = 2048;
+
+/// Storage key used by the admin to configure a custom JWT max length.
+pub const JWT_MAX_LEN_KEY: &[u8] = b"JWTMAXLEN";
+
+/// Maximum allowed token lifetime in seconds (24 hours).
+pub const MAX_JWT_LIFETIME: u64 = 86_400;
+
+/// Default clock skew tolerance in seconds.
+pub const DEFAULT_CLOCK_SKEW: u64 = 60;
+
+fn decode_base64url_char(c: u8) -> Option<u8> {
+    match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// Base64url decode (no padding required).
+///
+/// Decodes a base64url-encoded byte slice (RFC 4648 §5) without requiring
+/// `=` padding characters. Stops at the first `=` if present.
+///
+/// # Arguments
+///
+/// * `input` - Base64url-encoded bytes.
+///
+/// # Returns
+///
+/// `Ok(Vec<u8>)` on success, `Err(())` if any character is not valid base64url.
+///
+/// # Examples
+///
+/// ```rust
+/// use anchorkit::sep10_jwt::base64url_decode;
+///
+/// let decoded = base64url_decode(b"SGVsbG8").unwrap();
+/// assert_eq!(decoded, b"Hello");
+/// ```
+pub fn base64url_decode(input: &[u8]) -> Result<Vec<u8>, ()> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &ch in input {
+        if ch == b'=' {
+            break;
+        }
+        let val = decode_base64url_char(ch).ok_or(())?;
+        buffer = (buffer << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w == needle)
+}
+
+/// Parse `"exp": <digits>` (first occurrence).
+fn parse_json_exp(payload: &[u8]) -> Result<u64, ()> {
+    let key = b"\"exp\":";
+    let pos = find_bytes(payload, key).ok_or(())?;
+    let mut i = pos + key.len();
+    while i < payload.len() && payload[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut n: u64 = 0;
+    let mut any = false;
+    while i < payload.len() && payload[i].is_ascii_digit() {
+        any = true;
+        let d = (payload[i] - b'0') as u64;
+        n = n
+            .checked_mul(10)
+            .and_then(|x| x.checked_add(d))
+            .ok_or(())?;
+        i += 1;
+    }
+    if !any {
+        return Err(());
+    }
+    Ok(n)
+}
+
+/// Parse `"nbf": <digits>` (first occurrence). Returns `None` if claim is absent.
+fn parse_json_nbf(payload: &[u8]) -> Option<u64> {
+    let key = b"\"nbf\":";
+    let pos = find_bytes(payload, key)?;
+    let mut i = pos + key.len();
+    while i < payload.len() && payload[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut n: u64 = 0;
+    let mut any = false;
+    while i < payload.len() && payload[i].is_ascii_digit() {
+        any = true;
+        let d = (payload[i] - b'0') as u64;
+        n = n.checked_mul(10).and_then(|x| x.checked_add(d))?;
+        i += 1;
+    }
+    if !any { None } else { Some(n) }
+}
+
+/// Parse `"iat": <digits>` (first occurrence). Returns `None` if claim is absent.
+fn parse_json_iat(payload: &[u8]) -> Option<u64> {
+    let key = b"\"iat\":";
+    let pos = find_bytes(payload, key)?;
+    let mut i = pos + key.len();
+    while i < payload.len() && payload[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let mut n: u64 = 0;
+    let mut any = false;
+    while i < payload.len() && payload[i].is_ascii_digit() {
+        any = true;
+        let d = (payload[i] - b'0') as u64;
+        n = n.checked_mul(10).and_then(|x| x.checked_add(d))?;
+        i += 1;
+    }
+    if !any { None } else { Some(n) }
+}
+
+/// Parse `"jti":"..."` string value (first occurrence). Returns `None` if absent.
+fn parse_json_jti(payload: &[u8]) -> Option<Vec<u8>> {
+    let key = b"\"jti\":";
+    let pos = find_bytes(payload, key)?;
+    let mut i = pos + key.len();
+    while i < payload.len() && payload[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= payload.len() || payload[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < payload.len() {
+        if payload[i] == b'"' {
+            return Some(payload[start..i].to_vec());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse first `"iss":"..."` string value. Returns `None` if absent.
+fn parse_json_iss(payload: &[u8]) -> Option<Vec<u8>> {
+    let key = b"\"iss\":";
+    let pos = find_bytes(payload, key)?;
+    let mut i = pos + key.len();
+    while i < payload.len() && payload[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= payload.len() || payload[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    let start = i;
+    while i < payload.len() {
+        if payload[i] == b'"' {
+            return Some(payload[start..i].to_vec());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parse first `"sub":"..."` string value (no escape sequences inside value).
+fn parse_json_sub(env: &Env, payload: &[u8]) -> Result<String, ()> {
+    let key = b"\"sub\":";
+    let pos = find_bytes(payload, key).ok_or(())?;
+    let mut i = pos + key.len();
+    while i < payload.len() && payload[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= payload.len() || payload[i] != b'"' {
+        return Err(());
+    }
+    i += 1;
+    let start = i;
+    while i < payload.len() {
+        if payload[i] == b'"' {
+            let sub = &payload[start..i];
+            return Ok(String::from_bytes(env, sub));
+        }
+        i += 1;
+    }
+    Err(())
+}
+
+/// Verify a SEP-10-style JWT (JWS compact, EdDSA / Ed25519).
+///
+/// Performs the following checks in order:
+/// 1. Token length is within the configured maximum (default [`MAX_JWT_LEN`]).
+/// 2. Token has exactly two `.` separators (three parts).
+/// 3. Header contains `"EdDSA"`.
+/// 4. Signature is 64 bytes and passes Ed25519 verification against `anchor_public_key`.
+/// 5. `exp` claim is present and in the future.
+/// 6. `nbf` claim (if present) is not in the future.
+/// 7. `jti` claim (if present) has not been seen before (replay protection).
+/// 8. `sub` claim is present and, if `expected_sub` is `Some`, matches it.
+///
+/// The maximum accepted token length defaults to [`MAX_JWT_LEN`] (2048) but can
+/// be overridden by storing a `u32` under the `"JWTMAXLEN"` instance storage key.
+///
+/// # Arguments
+///
+/// * `env` - The Soroban execution environment (used for crypto, ledger time, and storage).
+/// * `token` - The compact JWS token string (`header.payload.signature`).
+/// * `anchor_public_key` - The 32-byte Ed25519 public key of the signing anchor.
+/// * `expected_sub` - When `Some`, the `sub` claim must equal this value.
+///   When `None`, the `sub` claim is parsed but not compared.
+///
+/// # Returns
+///
+/// `Ok(())` if all checks pass.
+///
+/// # Errors
+///
+/// Returns `Err(())` if any check fails (invalid signature, expired token,
+/// future `nbf`, replayed `jti`, mismatched `sub`, or malformed token).
+///
+/// # Examples
+///
+/// ```rust,no_run
+/// # use soroban_sdk::{Env, Bytes, String};
+/// # let env = Env::default();
+/// # let anchor_public_key = Bytes::from_slice(&env, &[0u8; 32]);
+/// # let token = String::from_str(&env, "header.payload.sig");
+/// use anchorkit::sep10_jwt::verify_sep10_jwt;
+///
+/// Clock skew tolerance (seconds) is read from the `"JWTSKEW"` instance key; defaults to
+/// [`DEFAULT_CLOCK_SKEW`] (60 s). A token whose `exp` is within the skew window of `now` is
+/// still accepted. If `exp - iat` exceeds [`MAX_JWT_LIFETIME`] (86 400 s) the token is rejected.
+///
+/// When `expected_sub` is [`None`], the token must still contain a parseable `sub` claim, but it
+/// is not compared to a caller-supplied address (see contract `verify_sep10_token`).
+pub fn verify_sep10_jwt(
+    env: &Env,
+    token: &String,
+    anchor_public_key: &Bytes,
+    expected_sub: Option<&String>,
+) -> Result<(), ()> {
+    if anchor_public_key.len() != 32 {
+        return Err(());
+    }
+
+    // Issue #64: use admin-configured max length if set, else fall back to default
+    let max_len: u32 = env
+        .storage()
+        .instance()
+        .get::<_, u32>(&soroban_sdk::symbol_short!("JWTMAXLEN"))
+        .unwrap_or(MAX_JWT_LEN);
+
+    let n = token.len();
+    if n == 0 || n > max_len {
+        return Err(());
+    }
+    let n_usize = n as usize;
+
+    // Allocate a buffer large enough for the configured max
+    let mut buf: Vec<u8> = alloc::vec![0u8; max_len as usize];
+    token.copy_into_slice(&mut buf[..n_usize]);
+
+    let mut dots: [usize; 2] = [0; 2];
+    let mut dot_count = 0usize;
+    for i in 0..n_usize {
+        if buf[i] == b'.' {
+            if dot_count < 2 {
+                dots[dot_count] = i;
+                dot_count += 1;
+            } else {
+                return Err(());
+            }
+        }
+    }
+    if dot_count != 2 {
+        return Err(());
+    }
+
+    let d0 = dots[0];
+    let d1 = dots[1];
+    if d0 == 0 || d1 <= d0 + 1 || d1 + 1 >= n_usize {
+        return Err(());
+    }
+
+    let header_b64 = &buf[..d0];
+    let payload_b64 = &buf[d0 + 1..d1];
+    let sig_b64 = &buf[d1 + 1..n_usize];
+
+    let header_dec = base64url_decode(header_b64).map_err(|_| ())?;
+    if !contains_subslice(&header_dec, b"EdDSA") {
+        return Err(());
+    }
+    // Reject tokens that claim a non-EdDSA algorithm alongside EdDSA (e.g. "alg":"RS256")
+    // by requiring the header to NOT contain any of the common non-EdDSA algorithm names.
+    for forbidden in &[b"RS256" as &[u8], b"RS384", b"RS512", b"HS256", b"HS384", b"HS512", b"ES256", b"ES384", b"ES512", b"none"] {
+        if contains_subslice(&header_dec, forbidden) {
+            return Err(());
+        }
+    }
+
+    let sig_dec = base64url_decode(sig_b64).map_err(|_| ())?;
+    if sig_dec.len() != 64 {
+        return Err(());
+    }
+
+    let signing_input = Bytes::from_slice(env, &buf[..d1]);
+    let sig_bytes = Bytes::from_slice(env, sig_dec.as_slice());
+
+    let pk: BytesN<32> = anchor_public_key.clone().try_into().map_err(|_| ())?;
+    let sig: BytesN<64> = sig_bytes.clone().try_into().map_err(|_| ())?;
+    env.crypto().ed25519_verify(&pk, &signing_input, &sig);
+
+    let payload_dec = base64url_decode(payload_b64).map_err(|_| ())?;
+    let exp = parse_json_exp(&payload_dec)?;
+    let now = env.ledger().timestamp();
+
+    // Read configurable clock skew tolerance (JWTSKEW), default 60 s
+    let skew: u64 = env
+        .storage()
+        .instance()
+        .get::<_, u64>(&soroban_sdk::symbol_short!("JWTSKEW"))
+        .unwrap_or(DEFAULT_CLOCK_SKEW);
+
+    // Token is expired if exp + skew <= now
+    if exp.saturating_add(skew) <= now {
+        return Err(());
+    }
+
+    // Enforce maximum token lifetime: exp - iat must not exceed 24 hours
+    if let Some(iat) = parse_json_iat(&payload_dec) {
+        if exp.saturating_sub(iat) > MAX_JWT_LIFETIME {
+            return Err(());
+        }
+    }
+
+    // Issue #61: reject tokens whose nbf is in the future
+    if let Some(nbf) = parse_json_nbf(&payload_dec) {
+        if nbf > now {
+            return Err(());
+        }
+    }
+
+    // Issue #63: jti replay protection — reject if jti was already used
+    if let Some(jti_bytes) = parse_json_jti(&payload_dec) {
+        let jti_key = (
+            soroban_sdk::symbol_short!("JTI"),
+            Bytes::from_slice(env, &jti_bytes),
+        );
+        if env.storage().temporary().has(&jti_key) {
+            return Err(());
+        }
+        // Mark jti as used until token expiry (ledger TTL approximation)
+        let ttl = (exp.saturating_sub(now) as u32).max(1);
+        env.storage().temporary().set(&jti_key, &true);
+        env.storage().temporary().extend_ttl(&jti_key, ttl, ttl);
+    }
+
+    let sub = parse_json_sub(env, &payload_dec)?;
+    if let Some(expected) = expected_sub {
+        if sub != *expected {
+            return Err(());
+        }
+    }
+
+    // iss claim must be present and non-empty (SEP-10 requirement)
+    match parse_json_iss(&payload_dec) {
+        Some(iss) if !iss.is_empty() => {}
+        _ => return Err(()),
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use std::string::ToString;
+    use std::format;
+    use ed25519_dalek::{Signer, SigningKey};
+    use rand::rngs::OsRng;
+    use soroban_sdk::testutils::{Address as _, Ledger, LedgerInfo};
+    use soroban_sdk::{Address, Env};
+
+    fn ledger(env: &Env, ts: u64) {
+        env.ledger().set(LedgerInfo {
+            timestamp: ts,
+            protocol_version: 21,
+            sequence_number: 0,
+            network_id: Default::default(),
+            base_reserve: 0,
+            min_persistent_entry_ttl: 4096,
+            min_temp_entry_ttl: 16,
+            max_entry_ttl: 6312000,
+        });
+    }
+
+    fn make_contract_id(env: &Env) -> Address {
+        env.register_contract(None, crate::contract::AnchorKitContract)
+    }
+
+    fn build_jwt(signing_key: &SigningKey, sub: &str, exp: u64) -> std::string::String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let header = r#"{"alg":"EdDSA","typ":"JWT"}"#;
+        let payload = format!(r#"{{"sub":"{}","exp":{},"iss":"https://anchor.example.com"}}"#, sub, exp);
+        let header_b64 = URL_SAFE_NO_PAD.encode(header);
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
+        let signing_input = format!("{}.{}", header_b64, payload_b64);
+        let sig = signing_key.sign(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        format!("{}.{}", signing_input, sig_b64)
+    }
+
+    fn build_jwt_full(
+        signing_key: &SigningKey,
+        sub: &str,
+        exp: u64,
+        nbf: Option<u64>,
+        jti: Option<&str>,
+    ) -> std::string::String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let header = r#"{"alg":"EdDSA","typ":"JWT"}"#;
+        let mut payload = format!(r#"{{"sub":"{}","exp":{},"iss":"https://anchor.example.com""#, sub, exp);
+        if let Some(n) = nbf {
+            payload.push_str(&format!(r#","nbf":{}"#, n));
+        }
+        if let Some(j) = jti {
+            payload.push_str(&format!(r#","jti":"{}""#, j));
+        }
+        payload.push('}');
+        let header_b64 = URL_SAFE_NO_PAD.encode(header);
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
+        let signing_input = format!("{}.{}", header_b64, payload_b64);
+        let sig = signing_key.sign(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        format!("{}.{}", signing_input, sig_b64)
+    }
+
+    fn build_jwt_with_alg(signing_key: &SigningKey, alg: &str, sub: &str, exp: u64) -> std::string::String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let header = format!(r#"{{"alg":"{}","typ":"JWT"}}"#, alg);
+        let payload = format!(r#"{{"sub":"{}","exp":{},"iss":"https://anchor.example.com"}}"#, sub, exp);
+        let header_b64 = URL_SAFE_NO_PAD.encode(header);
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
+        let signing_input = format!("{}.{}", header_b64, payload_b64);
+        let sig = signing_key.sign(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        format!("{}.{}", signing_input, sig_b64)
+    }
+
+    fn build_jwt_no_iss(signing_key: &SigningKey, sub: &str, exp: u64) -> std::string::String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let header = r#"{"alg":"EdDSA","typ":"JWT"}"#;
+        let payload = format!(r#"{{"sub":"{}","exp":{}}}"#, sub, exp);
+        let header_b64 = URL_SAFE_NO_PAD.encode(header);
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload);
+        let signing_input = format!("{}.{}", header_b64, payload_b64);
+        let sig = signing_key.sign(signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        format!("{}.{}", signing_input, sig_b64)
+    }
+
+    #[test]
+    fn base64url_roundtrip_simple() {
+        let dec = base64url_decode(b"SGVsbG8").unwrap();
+        assert_eq!(dec, b"Hello");
+    }
+
+    #[test]
+    fn verify_accepts_valid_token() {
+        let env = Env::default();
+        ledger(&env, 1_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, signing_key.verifying_key().as_bytes());
+
+        let attestor = Address::generate(&env);
+        let sub = attestor.to_string();
+        let sub_str: std::string::String = sub.to_string();
+        let jwt = build_jwt(&signing_key, sub_str.as_str(), 2_000);
+        let token = String::from_str(&env, jwt.as_str());
+
+        env.as_contract(&contract_id, || {
+            assert!(verify_sep10_jwt(&env, &token, &pk, Some(&sub)).is_ok());
+            assert!(verify_sep10_jwt(&env, &token, &pk, None).is_ok());
+        });
+    }
+
+    #[test]
+    fn verify_rejects_expired_token() {
+        let env = Env::default();
+        ledger(&env, 5_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, signing_key.verifying_key().as_bytes());
+
+        let attestor = Address::generate(&env);
+        let sub = attestor.to_string();
+        let sub_str: std::string::String = sub.to_string();
+        let jwt = build_jwt(&signing_key, sub_str.as_str(), 1_000);
+        let token = String::from_str(&env, jwt.as_str());
+
+        env.as_contract(&contract_id, || {
+            assert!(verify_sep10_jwt(&env, &token, &pk, Some(&sub)).is_err());
+        });
+    }
+
+    #[test]
+    #[should_panic]
+    fn verify_rejects_invalid_signature() {
+        let env = Env::default();
+        ledger(&env, 1_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let other_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, other_key.verifying_key().as_bytes());
+
+        let attestor = Address::generate(&env);
+        let sub = attestor.to_string();
+        let sub_str: std::string::String = sub.to_string();
+        let jwt = build_jwt(&signing_key, sub_str.as_str(), 2_000);
+        let token = String::from_str(&env, jwt.as_str());
+
+        env.as_contract(&contract_id, || {
+            assert!(verify_sep10_jwt(&env, &token, &pk, Some(&sub)).is_err());
+        });
+    }
+
+    #[test]
+    fn verify_rejects_token_with_future_nbf() {
+        let env = Env::default();
+        ledger(&env, 1_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, signing_key.verifying_key().as_bytes());
+
+        let attestor = Address::generate(&env);
+        let sub_str: std::string::String = attestor.to_string().to_string();
+        let jwt = build_jwt_full(&signing_key, sub_str.as_str(), 5_000, Some(2_000), None);
+        let token = String::from_str(&env, jwt.as_str());
+        env.as_contract(&contract_id, || {
+            assert!(verify_sep10_jwt(&env, &token, &pk, None).is_err());
+        });
+    }
+
+    #[test]
+    fn verify_accepts_token_with_past_nbf() {
+        let env = Env::default();
+        ledger(&env, 1_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, signing_key.verifying_key().as_bytes());
+
+        let attestor = Address::generate(&env);
+        let sub_str: std::string::String = attestor.to_string().to_string();
+        let jwt = build_jwt_full(&signing_key, sub_str.as_str(), 5_000, Some(500), None);
+        let token = String::from_str(&env, jwt.as_str());
+        env.as_contract(&contract_id, || {
+            assert!(verify_sep10_jwt(&env, &token, &pk, None).is_ok());
+        });
+    }
+
+    #[test]
+    fn verify_rejects_replayed_jti() {
+        let env = Env::default();
+        ledger(&env, 1_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, signing_key.verifying_key().as_bytes());
+
+        let attestor = Address::generate(&env);
+        let sub_str: std::string::String = attestor.to_string().to_string();
+        let jwt = build_jwt_full(&signing_key, sub_str.as_str(), 5_000, None, Some("unique-jti-abc"));
+        let token = String::from_str(&env, jwt.as_str());
+
+        env.as_contract(&contract_id, || {
+            assert!(verify_sep10_jwt(&env, &token, &pk, None).is_ok());
+            assert!(verify_sep10_jwt(&env, &token, &pk, None).is_err());
+        });
+    }
+
+    #[test]
+    fn verify_rejects_token_exceeding_default_max_len() {
+        let env = Env::default();
+        ledger(&env, 1_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, signing_key.verifying_key().as_bytes());
+
+        let long_sub = "G".repeat(2000);
+        let jwt = build_jwt(&signing_key, &long_sub, 5_000);
+        let token = String::from_str(&env, jwt.as_str());
+        env.as_contract(&contract_id, || {
+            assert!(verify_sep10_jwt(&env, &token, &pk, None).is_err());
+        });
+    }
+
+    #[test]
+    fn verify_accepts_token_within_custom_max_len() {
+        let env = Env::default();
+        ledger(&env, 1_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, signing_key.verifying_key().as_bytes());
+
+        let attestor = Address::generate(&env);
+        let sub_str: std::string::String = attestor.to_string().to_string();
+        let jwt2 = build_jwt(&signing_key, sub_str.as_str(), 5_000);
+        let token2 = String::from_str(&env, jwt2.as_str());
+        env.as_contract(&contract_id, || {
+            env.storage()
+                .instance()
+                .set(&soroban_sdk::symbol_short!("JWTMAXLEN"), &8192u32);
+            assert!(verify_sep10_jwt(&env, &token2, &pk, None).is_ok());
+        });
+    }
+
+    #[test]
+    fn verify_rejects_missing_iss_claim() {
+        let env = Env::default();
+        ledger(&env, 1_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, signing_key.verifying_key().as_bytes());
+
+        let attestor = Address::generate(&env);
+        let sub_str: std::string::String = attestor.to_string().to_string();
+        let jwt = build_jwt_no_iss(&signing_key, sub_str.as_str(), 5_000);
+        let token = String::from_str(&env, jwt.as_str());
+        env.as_contract(&contract_id, || {
+            assert!(verify_sep10_jwt(&env, &token, &pk, None).is_err());
+        });
+    }
+
+    #[test]
+    fn verify_rejects_rs256_algorithm() {
+        let env = Env::default();
+        ledger(&env, 1_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, signing_key.verifying_key().as_bytes());
+
+        let attestor = Address::generate(&env);
+        let sub_str: std::string::String = attestor.to_string().to_string();
+        // RS256 header — should be rejected even if EdDSA is absent
+        let jwt = build_jwt_with_alg(&signing_key, "RS256", sub_str.as_str(), 5_000);
+        let token = String::from_str(&env, jwt.as_str());
+        env.as_contract(&contract_id, || {
+            assert!(verify_sep10_jwt(&env, &token, &pk, None).is_err());
+        });
+    }
+
+    #[test]
+    fn verify_rejects_hs256_algorithm() {
+        let env = Env::default();
+        ledger(&env, 1_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, signing_key.verifying_key().as_bytes());
+
+        let attestor = Address::generate(&env);
+        let sub_str: std::string::String = attestor.to_string().to_string();
+        let jwt = build_jwt_with_alg(&signing_key, "HS256", sub_str.as_str(), 5_000);
+        let token = String::from_str(&env, jwt.as_str());
+        env.as_contract(&contract_id, || {
+            assert!(verify_sep10_jwt(&env, &token, &pk, None).is_err());
+        });
+    }
+
+    #[test]
+    fn verify_rejects_none_algorithm() {
+        let env = Env::default();
+        ledger(&env, 1_000);
+        let contract_id = make_contract_id(&env);
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let pk = Bytes::from_slice(&env, signing_key.verifying_key().as_bytes());
+
+        let attestor = Address::generate(&env);
+        let sub_str: std::string::String = attestor.to_string().to_string();
+        let jwt = build_jwt_with_alg(&signing_key, "none", sub_str.as_str(), 5_000);
+        let token = String::from_str(&env, jwt.as_str());
+        env.as_contract(&contract_id, || {
+            assert!(verify_sep10_jwt(&env, &token, &pk, None).is_err());
+        });
+    }
+}
