@@ -8,3 +8,7 @@ Cargo.lock
 /dist
 *.tar.gz
 *.sha256
+
+# Node
+node_modules/
+
